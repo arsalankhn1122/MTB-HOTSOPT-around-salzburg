@@ -2730,6 +2730,25 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
   }
   function currentBase() { return map.hasLayer(sat) ? 'sat' : map.hasLayer(street) ? 'street' : map.hasLayer(cyclosm) ? 'cyclosm' : 'topo'; }
   // everything the 3D map shows, taken from the 2D map's current state
+  // "Directions to start": the camera goes to my live location and looks along the way to the route start
+  let navCam = false;
+  const brgLL = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[0] - a[0]) * r) * Math.cos(b[1] * r),
+    x = Math.cos(a[1] * r) * Math.sin(b[1] * r) - Math.sin(a[1] * r) * Math.cos(b[1] * r) * Math.cos((b[0] - a[0]) * r); return Math.atan2(y, x) / r; };   // [lng, lat]
+  function navCamera(nav) {
+    if (!map.hasLayer(sat)) {                       // satellite photo with the 3D buildings: easiest to find the way
+      [street, topo, cyclosm].forEach(l => { if (map.hasLayer(l)) map.removeLayer(l); });
+      map.addLayer(sat); map.fire('baselayerchange', {layer: sat});
+    }
+    const me = [window.myLocation[1], window.myLocation[0]];
+    const along = d => { let s = 0; for (let i = 1; i < nav.length; i++) { s += map.distance([nav[i - 1][1], nav[i - 1][0]], [nav[i][1], nav[i][0]]); if (s >= d) return nav[i]; } return nav[nav.length - 1]; };
+    let look = along(300), mid = along(90);
+    // by train the line starts at the station, not here: then look from here toward the start of that line
+    if (map.distance([me[1], me[0]], [nav[0][1], nav[0][0]]) > 400) { look = nav[0]; mid = me; }
+    m3.flyTo({center: mid, bearing: brgLL(me, look), pitch: 68, zoom: 16.8, duration: 2200, essential: true,
+      padding: {top: 40, bottom: 40 + sheetOffset(), left: panelOffset(), right: 0}});
+  }
+  const _startNav3 = startNav;
+  startNav = function (r) { if (on) navCam = true; return _startNav3.apply(this, arguments); };
   function refresh(fly) {
     if (!m3 || !m3.getSource('starts')) return;
     const shown = shownRoutes(), sel = DATA.routes.find(r => r.id === state.selected);
@@ -2745,10 +2764,18 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
     const navLines = navLayer.getLayers().filter(l => l instanceof L.Polyline && !(l instanceof L.CircleMarker));
     const nav = navLines.length ? navLines[navLines.length - 1].getLatLngs().map(p => [p.lng, p.lat]) : null;
     m3.getSource('nav').setData(fc(nav ? [{type: 'Feature', properties: {}, geometry: {type: 'LineString', coordinates: nav}}] : []));
+    if (navCam && nav && nav.length > 1 && window.myLocation) { navCam = false; navCamera(nav); }
     syncLayers();
     if (fly && sel) {
-      const b = sel.coords.reduce((bb, c) => [[Math.min(bb[0][0], c[1]), Math.min(bb[0][1], c[0])], [Math.max(bb[1][0], c[1]), Math.max(bb[1][1], c[0])]], [[180, 90], [-180, -90]]);
-      m3.fitBounds(b, {padding: {top: 60, bottom: 60, left: 60 + (window.innerWidth > 820 ? panelOffset() : 0), right: 60}, pitch: 62, bearing: m3.getBearing() || -20, duration: 1800, maxZoom: 15});
+      // stand at the route start and look along the way: the camera turns in the riding direction,
+      // tilts down and shows the first kilometre of the route ahead, so the path is easy to follow
+      const pts = sel.snap || sel.coords, start = pts[0];
+      const ahead = d => { let s = 0; for (let i = 1; i < pts.length; i++) { s += map.distance([pts[i - 1][0], pts[i - 1][1]], [pts[i][0], pts[i][1]]); if (s >= d) return pts[i]; } return pts[pts.length - 1]; };
+      const brg = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r),
+        x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return Math.atan2(y, x) / r; };
+      const look = ahead(700), mid = ahead(220);
+      m3.flyTo({center: ll2(mid), bearing: brg(start, look), pitch: 66, zoom: 15.6, duration: 2200, essential: true,
+        padding: {top: 40, bottom: 40 + sheetOffset(), left: panelOffset(), right: 0}});
     }
   }
   // layer menu (top right) switches the 3D layers too
@@ -2758,7 +2785,7 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
     const b = currentBase(); ['sat', 'topo', 'street', 'cyclosm'].forEach(k => vis(k, k === b));
     vis('wmt_mtb', map.hasLayer(wmtMtb)); vis('wmt_cycling', map.hasLayer(wmtCycle)); vis('wmt_hiking', map.hasLayer(wmtHike));
     vis('heat', map.hasLayer(heat));
-    vis('starts', map.hasLayer(startLayer));
+    vis('starts', map.hasLayer(startLayer)); vis('starts-glow', map.hasLayer(startLayer));
     vis('allroutes', map.hasLayer(routeLayer));
     vis('area-line', map.hasLayer(circle)); vis('area-centre', map.hasLayer(circle));
   }
@@ -2849,6 +2876,7 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
       sources.cyclosm = {type: 'raster', tiles: ['a', 'b', 'c'].map(s => CYCLOSM_URL.replace('{s}', s)), tileSize: 256, maxzoom: 20};
       ['mtb', 'cycling', 'hiking'].forEach(k => sources['wmt_' + k] = {type: 'raster', tiles: [WMT(k)], tileSize: 256, maxzoom: 18});
       ['route', 'allroutes', 'starts', 'heat', 'area', 'nav', 'live'].forEach(k => sources[k] = {type: 'geojson', data: fc([])});
+      sources.omt = {type: 'vector', url: 'https://tiles.openfreemap.org/planet'};   // OpenStreetMap buildings with heights (OpenFreeMap, free, no key)
       const b = currentBase();
       m3 = new gl.Map({
         container: 'm3-canvas', center: [c.lng, c.lat], zoom: Math.max(1, map.getZoom() - 1), pitch: 60, bearing: -20, maxPitch: 80, attributionControl: false,
@@ -2856,6 +2884,12 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
           {id: 'bg', type: 'background', paint: {'background-color': '#dfe6e9'}},
           ...[...Object.keys(BASES), 'cyclosm'].map(k => ({id: k, type: 'raster', source: k, layout: {visibility: k === b ? 'visible' : 'none'}})),
           {id: 'hills', type: 'hillshade', source: 'shade', paint: {'hillshade-exaggeration': 0.35, 'hillshade-shadow-color': '#2b2a27'}},
+          // 3D buildings from zoom 14: real heights where OpenStreetMap has them, otherwise about 3 floors
+          {id: 'buildings3d', type: 'fill-extrusion', source: 'omt', 'source-layer': 'building', minzoom: 14, filter: ['!=', ['get', 'hide_3d'], true],
+            paint: {'fill-extrusion-color': '#e9e4dc',
+              'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 14, 0, 15, ['coalesce', ['get', 'render_height'], 10]],
+              'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+              'fill-extrusion-opacity': ['interpolate', ['linear'], ['zoom'], 14, 0, 15, 0.88]}},
           ...['mtb', 'cycling', 'hiking'].map(k => ({id: 'wmt_' + k, type: 'raster', source: 'wmt_' + k, layout: {visibility: 'none'}, paint: {'raster-opacity': .9}})),
           {id: 'heat', type: 'heatmap', source: 'heat', paint: {'heatmap-weight': ['get', 'w'], 'heatmap-intensity': 1, 'heatmap-opacity': 0.75,
             'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 9, 4, 12, 10, 15, 24],
@@ -2870,14 +2904,31 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
           // live track while recording (Tracking tab)
           {id: 'live-casing', type: 'line', source: 'live', layout: {'line-join': 'round', 'line-cap': 'round'}, paint: {'line-color': '#ffffff', 'line-width': 9}},
           {id: 'live-line', type: 'line', source: 'live', layout: {'line-join': 'round', 'line-cap': 'round'}, paint: {'line-color': '#e5484d', 'line-width': 5.5}},
+          {id: 'starts-glow', type: 'circle', source: 'starts', paint: {'circle-color': '#d7262b', 'circle-radius': 7, 'circle-blur': 1, 'circle-opacity': 0,
+            'circle-pitch-alignment': 'viewport'}},
           {id: 'starts', type: 'circle', source: 'starts', paint: {'circle-color': '#d7262b', 'circle-radius': ['case', ['==', ['get', 'sel'], 1], 10, 7],
             'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2.5, 'circle-pitch-alignment': 'viewport'}}
         ]}
       });
       requestAnimationFrame(() => m3.resize()); addEventListener('resize', () => on && m3.resize());
-      m3.on('load', () => { m3.resize(); m3.setTerrain({source: 'dem', exaggeration: 1.4}); msg(''); refresh(true); syncLoc(); if (liveData) live3d(liveData.pts, liveData.follow); });
+      m3.on('load', () => { m3.resize(); m3.setTerrain({source: 'dem', exaggeration: 1.4}); msg(''); refresh(true); syncLoc(); if (liveData) live3d(liveData.pts, liveData.follow); pulse3d(); });
+      // the same animations as in 2D: the heat map fades slowly (60 % – 100 %), the bike icons grow a little and glow red
+      const still = matchMedia('(prefers-reduced-motion: reduce)');
+      let lastPulse = 0;
+      function pulse3d(t) {
+        requestAnimationFrame(pulse3d);
+        if (!on || !m3.isStyleLoaded() || t - lastPulse < 40) return;   // only while 3D is open, about 25 frames a second
+        lastPulse = t;
+        const heatOn = map.hasLayer(pulseLayer) && !still.matches;
+        const h = heatOn ? 0.8 + 0.2 * Math.cos(t / 2800 * 2 * Math.PI) : 1;                     // 1 → 0.6 → 1 in 2.8 s
+        const g = still.matches ? 0 : (1 - Math.cos(t / 2200 * 2 * Math.PI)) / 2;                // 0 → 1 → 0 in 2.2 s
+        m3.setPaintProperty('heat', 'heatmap-opacity', 0.75 * h);
+        m3.setPaintProperty('starts', 'circle-radius', ['*', ['case', ['==', ['get', 'sel'], 1], 10, 7], 1 + 0.08 * g]);
+        m3.setPaintProperty('starts-glow', 'circle-radius', ['*', ['case', ['==', ['get', 'sel'], 1], 10, 7], 1 + 0.9 * g]);
+        m3.setPaintProperty('starts-glow', 'circle-opacity', 0.55 * g);
+      }
       let tileErrors = 0;
-      m3.on('error', e => { tileErrors++; console.warn('3D map:', e && e.error);
+      m3.on('error', e => { if (e && e.sourceId === 'omt') { console.warn('3D buildings:', e.error); return; } tileErrors++; console.warn('3D map:', e && e.error);
         if (tileErrors === 8 && !m3.areTilesLoaded()) msg('Terrain could not load. Check your internet connection.'); });
       m3.on('moveend', follow);
       m3.on('dragstart', () => document.dispatchEvent(new Event('m3drag')));
@@ -3812,6 +3863,200 @@ function downloadGpx(name, pts) {
   btn.onclick = close;
   W.addEventListener('click', e => { if (e.target === W) close(); });
   document.addEventListener('keydown', e => { if (!closed && (e.key === 'Escape' || e.key === 'Enter')) { e.preventDefault(); close(); } }, true);
+})();
+
+// ---------- Photo 3D: Google Photorealistic 3D Tiles (like Google Earth), shown with CesiumJS ----------
+// Needs a free Cesium ion token (cesium.com → Access Tokens). The token is kept only in this browser.
+// Routes, bike icons, live location and the directions line are drawn on top of the 3D city and mountains.
+(function () {
+  const VER = '1.121.0', BASE = `https://unpkg.com/cesium@${VER}/Build/Cesium/`, KEY = 'mtb-cesium-token';
+  const css = document.createElement('style');
+  css.textContent = `
+#p3d { position: absolute; inset: 0; z-index: 820; background: #0d1114; }
+#p3d[hidden] { display: none; }
+#p3d .p3d-view { position: absolute; inset: 0; }
+#p3d .p3d-view .cesium-widget-credits { font-size: 10px; }
+.btnp3d { display: block; width: 34px; height: 30px; margin-top: 6px !important; font: 700 10.5px system-ui, sans-serif; line-height: 1; color: var(--ink); cursor: pointer; padding: 0;
+  background: var(--glass-sheen, none), var(--glass, var(--surface)); }
+body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
+.p3d-card { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(380px, calc(100vw - 32px)); box-sizing: border-box; padding: 18px;
+  border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: 0 10px 30px rgba(0,0,0,.4); font-size: 14px; line-height: 1.45; }
+.p3d-card h3 { margin: 0 0 6px; font-size: 17px; }
+.p3d-card ol { margin: 6px 0 10px; padding-left: 20px; }
+.p3d-card input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--page); color: var(--ink); }
+.p3d-card .row { display: flex; gap: 8px; margin-top: 10px; }
+.p3d-card button { flex: 1; font: inherit; font-weight: 650; padding: 8px 10px; border-radius: 10px; border: 0; cursor: pointer; }
+.p3d-card .go { background: #1a73e8; color: #fff; } .p3d-card .no { background: var(--hover, #eee); color: var(--ink); }
+.p3d-card a { color: #1a73e8; }
+.p3d-msg { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: rgba(0,0,0,.65); color: #fff; font-size: 12.5px; }
+.p3d-msg:empty { display: none; }
+.p3d-bar { position: absolute; right: 12px; bottom: 34px; display: flex; flex-direction: column; gap: 6px; }
+.p3d-bar button { width: 40px; height: 40px; border-radius: 50%; border: 0; background: rgba(255,255,255,.92); color: #111; font-size: 17px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+@media (max-width: 820px) { .p3d-bar { bottom: calc(var(--sheet-h, 0px) + 90px); } }`;
+  document.head.appendChild(css);
+
+  const mapEl = document.getElementById('map');
+  const box = document.createElement('div'); box.id = 'p3d'; box.hidden = true;
+  box.innerHTML = '<div class="p3d-view" id="p3d-view"></div><div class="p3d-msg" id="p3d-msg" role="status"></div>'
+    + '<div class="p3d-bar"><button type="button" id="p3d-me" title="My location" aria-label="My location">◎</button>'
+    + '<button type="button" id="p3d-route" title="Look along the route" aria-label="Look along the route">🚵</button></div>';
+  mapEl.appendChild(box);
+  ['pointerdown', 'mousedown', 'touchstart', 'wheel', 'click', 'dblclick', 'contextmenu'].forEach(ev => box.addEventListener(ev, e => e.stopPropagation()));
+  const msg = t => { box.querySelector('#p3d-msg').textContent = t || ''; };
+  let viewer = null, C = null, lib = null, on = false, btn = null, tiles = null;
+  const token = () => { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } };
+
+  // the button under "3D"
+  const ctrl = L.control({position: 'topleft'});
+  ctrl.onAdd = () => { btn = L.DomUtil.create('button', 'leaflet-bar btnp3d'); btn.type = 'button'; btn.innerHTML = 'Photo<br>3D';
+    btn.title = 'Photo 3D (Google 3D tiles)'; btn.setAttribute('aria-label', 'Photo 3D map'); L.DomEvent.disableClickPropagation(btn);
+    L.DomEvent.on(btn, 'click', () => on ? close() : open()); return btn; };
+  ctrl.addTo(map);
+
+  const loadLib = () => lib || (lib = new Promise((ok, fail) => {
+    window.CESIUM_BASE_URL = BASE;
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = BASE + 'Widgets/widgets.css'; document.head.appendChild(l);
+    const s = document.createElement('script'); s.src = BASE + 'Cesium.js'; s.onload = () => ok(window.Cesium); s.onerror = () => { lib = null; fail(); };
+    document.head.appendChild(s);
+  }));
+
+  function askToken() {
+    const card = document.createElement('div'); card.className = 'p3d-card';
+    card.innerHTML = `<h3>Photo 3D – like Google Earth</h3>
+      <div>This view uses Google's photorealistic 3D city and mountains. It needs a free key once:</div>
+      <ol><li>Make a free account at <a href="https://ion.cesium.com/signup" target="_blank" rel="noopener">cesium.com</a></li>
+      <li>Open <b>Access Tokens</b>, copy the <b>Default</b> token</li><li>Paste it here</li></ol>
+      <input type="text" id="p3d-tok" placeholder="Paste your Cesium ion token" autocomplete="off" spellcheck="false">
+      <div class="row"><button type="button" class="no" id="p3d-no">Cancel</button><button type="button" class="go" id="p3d-go">Open Photo 3D</button></div>
+      <div style="font-size:11.5px;opacity:.75;margin-top:8px">The token stays only in this browser.</div>`;
+    box.appendChild(card);
+    card.querySelector('#p3d-no').onclick = () => { card.remove(); close(); };
+    card.querySelector('#p3d-go').onclick = () => {
+      const t = card.querySelector('#p3d-tok').value.trim(); if (t.length < 20) { card.querySelector('#p3d-tok').focus(); return; }
+      try { localStorage.setItem(KEY, t); } catch (e) {}
+      card.remove(); start();
+    };
+  }
+
+  function open() {
+    if (window._is3d && window._is3d() && window._close3d) window._close3d();   // only one 3D view at a time
+    on = true; box.hidden = false; document.body.classList.add('is-p3d');
+    if (btn) { btn.innerHTML = '2D'; btn.title = 'Back to the 2D map'; }
+    if (!token()) { askToken(); return; }
+    start();
+  }
+  function close() {
+    on = false; box.hidden = true; document.body.classList.remove('is-p3d');
+    box.querySelectorAll('.p3d-card').forEach(c => c.remove());
+    if (btn) { btn.innerHTML = 'Photo<br>3D'; btn.title = 'Photo 3D (Google 3D tiles)'; }
+  }
+  window._closeP3d = close;
+
+  async function start() {
+    msg('Loading Photo 3D…');
+    try { C = await loadLib(); } catch (e) { msg('Photo 3D could not load. Check your internet connection.'); return; }
+    if (!viewer) {
+      C.Ion.defaultAccessToken = token();
+      viewer = new C.Viewer('p3d-view', {globe: false, baseLayer: false, baseLayerPicker: false, geocoder: false, homeButton: false, sceneModePicker: false,
+        navigationHelpButton: false, animation: false, timeline: false, fullscreenButton: false, infoBox: false, selectionIndicator: false, requestRenderMode: false});
+      viewer.scene.skyAtmosphere.show = true;
+      try {
+        tiles = await C.createGooglePhotorealistic3DTileset();
+        viewer.scene.primitives.add(tiles);
+      } catch (e) {
+        msg('The token did not work. Check it and try again.');
+        try { localStorage.removeItem(KEY); } catch (e2) {}
+        viewer.destroy(); viewer = null; setTimeout(() => { if (on) { msg(''); askToken(); } }, 1800);
+        return;
+      }
+      const h = new C.ScreenSpaceEventHandler(viewer.scene.canvas);
+      h.setInputAction(ev => {
+        const p = viewer.scene.pick(ev.position), id = p && p.id && p.id.properties && p.id.properties.rid;
+        if (id) { select(+id.getValue(), false); }
+      }, C.ScreenSpaceEventType.LEFT_CLICK);
+      document.addEventListener('mylocation', () => on && drawMe());
+    }
+    msg(''); draw(); camRoute(true);
+  }
+
+  // ---- drawing ----
+  const ents = {routes: [], starts: [], nav: null, me: null};
+  const pinImg = (() => { const c = document.createElement('canvas'); c.width = c.height = 48; const x = c.getContext('2d');
+    x.fillStyle = '#d7262b'; x.strokeStyle = '#fff'; x.lineWidth = 5; x.beginPath(); x.arc(24, 24, 20, 0, 7); x.fill(); x.stroke();
+    x.fillStyle = '#fff'; x.font = '24px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('🚵', 24, 26); return c.toDataURL(); })();
+  const deg = pts => pts.flatMap(p => [p[1], p[0]]);
+  function draw() {
+    if (!viewer) return;
+    const E = viewer.entities; ents.routes.concat(ents.starts).forEach(e => E.remove(e)); ents.routes = []; ents.starts = [];
+    const shown = DATA.routes.filter(r => typeof startMarkers === 'object' && startMarkers[r.id] && startLayer.hasLayer(startMarkers[r.id]));
+    const sel = DATA.routes.find(r => r.id === state.selected);
+    const lines = map.hasLayer(routeLayer) ? shown : (sel ? [sel] : []);
+    lines.forEach(r => ents.routes.push(E.add({polyline: {positions: C.Cartesian3.fromDegreesArray(deg(r.snap || r.coords)), width: r === sel ? 7 : 3.5,
+      material: C.Color.fromCssColorString(r === sel ? '#1a73e8' : colorOf(r.source)).withAlpha(r === sel ? 1 : .8), clampToGround: true,
+      classificationType: C.ClassificationType.CESIUM_3D_TILE}})));
+    shown.forEach(r => ents.starts.push(E.add({position: C.Cartesian3.fromDegrees(r.coords[0][1], r.coords[0][0]), properties: {rid: r.id},
+      billboard: {image: pinImg, width: r === sel ? 34 : 26, height: r === sel ? 34 : 26, heightReference: C.HeightReference.CLAMP_TO_GROUND,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY}, description: r.name})));
+    drawNav(); drawMe();
+  }
+  function drawNav() {
+    if (!viewer) return;
+    if (ents.nav) { viewer.entities.remove(ents.nav); ents.nav = null; }
+    const navLines = navLayer.getLayers().filter(l => l instanceof L.Polyline && !(l instanceof L.CircleMarker));
+    if (!navLines.length) return;
+    const ll = navLines[navLines.length - 1].getLatLngs().map(p => [p.lat, p.lng]);
+    ents.nav = viewer.entities.add({polyline: {positions: C.Cartesian3.fromDegreesArray(deg(ll)), width: 6, clampToGround: true,
+      classificationType: C.ClassificationType.CESIUM_3D_TILE, material: new C.PolylineDashMaterialProperty({color: C.Color.fromCssColorString('#7b3fe4'), dashLength: 18})}});
+    return ll;
+  }
+  function drawMe() {
+    if (!viewer) return;
+    if (ents.me) { viewer.entities.remove(ents.me); ents.me = null; }
+    const m = window.myLocation; if (!m) return;
+    ents.me = viewer.entities.add({position: C.Cartesian3.fromDegrees(m[1], m[0]), point: {pixelSize: 16, color: C.Color.fromCssColorString('#1a73e8'),
+      outlineColor: C.Color.WHITE, outlineWidth: 3, heightReference: C.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY}});
+  }
+
+  // ---- camera: stand behind a point and look in a direction ----
+  const brg = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r),
+    x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return Math.atan2(y, x); };
+  const along = (pts, d) => { let s = 0; for (let i = 1; i < pts.length; i++) { s += map.distance(pts[i - 1].slice(0, 2), pts[i].slice(0, 2)); if (s >= d) return pts[i]; } return pts[pts.length - 1]; };
+  async function look(at, toward, range) {
+    if (!viewer) return;
+    let hgt = 450;   // ground height in metres, read from the 3D tiles when possible
+    try { const c = await viewer.scene.sampleHeightMostDetailed([C.Cartographic.fromDegrees(at[1], at[0])]); if (c[0] && isFinite(c[0].height)) hgt = c[0].height; } catch (e) {}
+    viewer.camera.flyToBoundingSphere(new C.BoundingSphere(C.Cartesian3.fromDegrees(at[1], at[0], hgt), 1),
+      {offset: new C.HeadingPitchRange(brg(at, toward), C.Math.toRadians(-28), range), duration: 2.2});
+  }
+  function camRoute(fallback) {
+    const r = DATA.routes.find(x => x.id === state.selected);
+    if (r) { const p = r.snap || r.coords; look(along(p, 120), along(p, 700), 520); return; }
+    if (fallback) { const c = map.getCenter(); look([c.lat, c.lng], [c.lat + 0.01, c.lng], 2200); }
+  }
+  function camNav() {
+    const ll = drawNav(), m = window.myLocation; if (!ll || !m) return;
+    const far = map.distance(m, ll[0]) > 400;   // by train the line starts at the station
+    look(far ? m : along(ll, 60), far ? ll[0] : along(ll, 300), 380);
+  }
+  box.querySelector('#p3d-route').onclick = () => camRoute(false);
+  box.querySelector('#p3d-me').onclick = () => {
+    if (window.myLocation) { const m = window.myLocation; look(m, [m[0] + 0.003, m[1]], 450); return; }
+    const lb = document.querySelector('.locate-btn'); if (lb) lb.click();
+    const once = () => { document.removeEventListener('mylocation', once); if (on && window.myLocation) { const m = window.myLocation; look(m, [m[0] + 0.003, m[1]], 450); } };
+    document.addEventListener('mylocation', once);
+  };
+
+  // keep it in step with the 2D map: selected tour, filters, directions
+  const _sel = select; select = function (id, zoom) { const out = _sel.apply(this, arguments); if (on && viewer) { draw(); camRoute(false); } return out; };
+  const _ren = render; render = function () { const out = _ren.apply(this, arguments); if (on && viewer) draw(); return out; };
+  let wantNav = false;
+  const _sn = startNav; startNav = function () { if (on) wantNav = true; return _sn.apply(this, arguments); };
+  ['addLayer', 'clearLayers'].forEach(fn => { const f = navLayer[fn].bind(navLayer); navLayer[fn] = function (...a) { const out = f(...a);
+    if (on && viewer) setTimeout(() => { drawNav(); if (wantNav && navLayer.getLayers().some(l => l instanceof L.Polyline && !(l instanceof L.CircleMarker))) { wantNav = false; camNav(); } }, 0);
+    return out; }; });
+  map.on('overlayadd overlayremove', () => on && viewer && draw());
+  // the normal 3D button closes Photo 3D first
+  document.addEventListener('click', e => { if (on && e.target.closest && e.target.closest('.btn3d')) close(); }, true);
 })();
 </script>
 </body>
