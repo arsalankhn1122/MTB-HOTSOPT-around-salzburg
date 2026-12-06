@@ -3470,6 +3470,16 @@ function downloadGpx(name, pts) {
   const ACTS = [['🚵', 'MTB ride'], ['⚡', 'E-MTB ride'], ['🚴', 'Bike ride'], ['🥾', 'Hike']];
   T.act = 0; T.follow = true; T.use3d = true;
   try { T.act = Math.min(3, +localStorage.getItem('mtb-act') || 0); T.use3d = localStorage.getItem('mtb-trk3d-v2') === '1'; } catch (e) {}   // Start Tour uses the 2D map until 3D is chosen in the ••• menu
+  // the map's 2D / 3D button also switches the tour view: the tour stays in the view you chose
+  document.addEventListener('click', e => {
+    if (!e.target.closest || !e.target.closest('.btn3d')) return;
+    setTimeout(() => {
+      T.use3d = !!(window._is3d && window._is3d());
+      try { localStorage.setItem('mtb-trk3d-v2', T.use3d ? '1' : '0'); } catch (x) {}
+      if (T.use3d && T.on && window._live3d) window._live3d(T.pts.length ? T.pts : (window.myLocation ? [[window.myLocation[0], window.myLocation[1]]] : []), T.follow);
+      if (typeof updTrk === 'function') updTrk();
+    }, 80);
+  });
   const trk = document.createElement('div'); trk.className = 'trk'; trk.hidden = true;
   trk.innerHTML = `<div class="trk-stats" hidden><div><b data-k="time">0:00:00</b><span>Time</span></div><div><b data-k="km">0.00</b><span>km</span></div>`
     + `<div><b data-k="spd">0.0</b><span>km/h</span></div><div><b data-k="up">0</b><span>m climb</span></div></div>`
@@ -3518,7 +3528,8 @@ function downloadGpx(name, pts) {
       // a tour is selected and you are not at its start yet: show the bike way to the start on the 2D map
       const sr = DATA.routes.find(x => x.id === state.selected);
       if (sr && window.myLocation && map.distance(window.myLocation.slice(0, 2), sr.coords[0].slice(0, 2)) > 100 && typeof startNav === 'function') startNav(sr);
-      if (T.use3d && !document.body.classList.contains('lite') && window._open3d) { window._open3d(); if (window._live3d) window._live3d(window.myLocation ? [[window.myLocation[0], window.myLocation[1]]] : [], true); } }
+      // the map you chose before decides: 3D open -> tour live in 3D; otherwise the tour runs on the 2D map
+      if (window._is3d && window._is3d() && !document.body.classList.contains('lite') && window._open3d) { window._open3d(); if (window._live3d) window._live3d(window.myLocation ? [[window.myLocation[0], window.myLocation[1]]] : [], true); } }
     if (t === 'pause') { T.paused = true; T.pauseAt = Date.now(); }
     if (t === 'resume') { T.pausedMs += Date.now() - T.pauseAt; T.paused = false; }
     if (t === 'stop') { const ok = T.pts.length > 1; recStop(); trkMsg(ok ? 'Saved – see My MTB' : 'Too short to save'); }
