@@ -143,8 +143,12 @@ svg text { fill: var(--muted); font-size: 11px; }
 .locate-btn.wait svg { animation: locpulse 1s ease-in-out infinite; }
 @keyframes locpulse { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .locate-btn.wait svg { animation: none; } }
-/* ⚡ Lite mode: no animations, no glass blur, no 3D buttons, no weather box - the map draws faster */
-body.lite *, body.lite *::before, body.lite *::after { animation: none !important; transition: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+/* ⚡ Lite mode: no animations, no 3D buttons, no weather box - the map draws faster */
+/* CHANGED: Lite no longer removes the glass blur. Panels, boxes and buttons keep the Full-mode variables (--glass, --glass-blur ...), so they look the same. */
+body.lite *, body.lite *::before, body.lite *::after { animation: none !important; transition: none !important; }
+/* readable text on the see-through glass over any basemap: a soft halo in the panel colour (--surface is light in light mode, dark in dark mode) */
+body.lite { text-shadow: 0 0 2px var(--surface), 0 0 6px color-mix(in srgb, var(--surface) 70%, transparent); }
+body.lite .leaflet-control-attribution, body.lite .wx-box, body.lite .loc-msg, body.lite .m-lite-btn span { color: var(--ink); }
 body.lite .btn3d, body.lite .btnp3d, body.lite .wx-box, body.lite .legend-box { display: none !important; }
 .lite-btn[aria-pressed="true"] { background: #f2b705; color: #111; }
 /* phone: Lite / Full switch on the map, under the weather box */
@@ -1916,6 +1920,15 @@ window.addEventListener('resize', () => renderProfile(DATA.routes.find(r => r.id
     LOC.dot.bindTooltip(`You are here · ±${acc} m · ${km.toFixed(1)} km from Salzburg centre`);
     if (LOC.first) { centerOn(ll, Math.max(map.getZoom(), 15)); LOC.first = false; }
     setState('on'); say('');
+    // ADDED: last known position and direction of travel (used by the 3D cameras)
+    const prev = window.myLastLocation; window.myLastLocation = ll;
+    const hd = p.coords.heading;
+    if (Number.isFinite(hd) && (p.coords.speed == null || p.coords.speed > 0.5)) window.myHeading = hd;
+    else if (prev && haversineKm(prev, ll) > 0.008) {
+      const r = Math.PI / 180, y = Math.sin((ll[1] - prev[1]) * r) * Math.cos(ll[0] * r),
+        x = Math.cos(prev[0] * r) * Math.sin(ll[0] * r) - Math.sin(prev[0] * r) * Math.cos(ll[0] * r) * Math.cos((ll[1] - prev[1]) * r);
+      window.myHeading = (Math.atan2(y, x) / r + 360) % 360;
+    }
     window.myLocation = ll; document.dispatchEvent(new Event('mylocation'));
   }
   function onErr(e) {
@@ -2823,20 +2836,76 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
   // everything the 3D map shows, taken from the 2D map's current state
   // "Directions to start": the camera goes to my live location and looks along the way to the route start
   let navCam = false;
+  // ===== ADDED: safe helpers, camera state and the "start at my live location" flight =====
+  let camBusy = false, flightId = 0;       // camBusy: a start flight is running; flightId cancels older flights
+  const okNum = v => typeof v === 'number' && Number.isFinite(v);
+  const okLoc = p => Array.isArray(p) && okNum(p[0]) && okNum(p[1]) && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180;   // [lat, lng]
+  const sleepUntil = (cond, ms) => new Promise(res => { const t0 = Date.now(); (function tick() {
+    let ok = false; try { ok = !!cond(); } catch (e) {}
+    if (ok || Date.now() - t0 > ms) return res(ok); setTimeout(tick, 120); })(); });
+  const EASE = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;     // gentle ease-in-out
+  const setBusy = v => { camBusy = v; window._camBusy3d = v; };
+  function stopFlight() { flightId++; setBusy(false); try { m3 && m3.stop(); } catch (e) {} }   // 2D pressed: the animation stops cleanly
+  const groundAt = ll => { try { const e = m3.queryTerrainElevation(new maplibregl.LngLat(ll[1], ll[0])); return okNum(e) ? e : null; } catch (e) { return null; } };
+  async function findMe(id) {
+    if (okLoc(window.myLocation)) return {ll: window.myLocation, live: true};
+    msg('Finding your location…');
+    const lb = document.querySelector('.locate-btn'), t0 = Date.now();
+    if (lb && lb.getAttribute('aria-pressed') !== 'true') lb.click();             // switches live location on (asks for permission)
+    await sleepUntil(() => id !== flightId || okLoc(window.myLocation)
+      || (Date.now() - t0 > 900 && lb && lb.getAttribute('aria-pressed') === 'false'), 9000);   // stops early when permission is denied
+    if (okLoc(window.myLocation)) return {ll: window.myLocation, live: true};
+    if (okLoc(window.myLastLocation)) return {ll: window.myLastLocation, live: false};   // fallback 1: last known position
+    const c = map.getCenter(); return {ll: [c.lat, c.lng], live: false};                  // fallback 2: map centre
+  }
+  async function liveStart() {
+    const id = ++flightId, alive = () => id === flightId && on && m3;
+    setBusy(true);
+    try {
+      const found = await findMe(id); if (!alive()) return;
+      msg('Loading 3D terrain…');
+      // wait until the style and the terrain are ready, so the camera does not jump or land at the wrong height
+      await sleepUntil(() => !alive() || (m3.isStyleLoaded() && m3.getTerrain && m3.getTerrain()), 10000); if (!alive()) return;
+      const me = found.ll, brg = okNum(window.myHeading) ? window.myHeading : 0;      // direction of travel, north if unknown
+      m3.jumpTo({center: ll2(me), zoom: 12.8, pitch: 40, bearing: brg});             // start wide above my position ...
+      await new Promise(res => { if (m3.areTilesLoaded()) return res(); const t = setTimeout(res, 5000); m3.once('idle', () => { clearTimeout(t); res(); }); });
+      if (!alive()) return;
+      const ground = groundAt(me);                                                      // terrain height at my position (null = not known)
+      msg(found.live ? '' : 'Live location not available – starting at the last known position');
+      if (!found.live) setTimeout(() => { if (id === flightId) msg(''); }, 3500);
+      m3.once('moveend', () => { if (id === flightId) setBusy(false); });
+      // ... and fly down slowly (3.5 s) to a tilted view above the roofs. Without a known ground height: a little higher, to be safe
+      m3.flyTo({center: ll2(me), zoom: ground == null ? 15.5 : 16, pitch: 60, bearing: brg, duration: 3500, easing: EASE, essential: true,
+        padding: {top: 40, bottom: 40 + sheetOffset(), left: panelOffset(), right: 0}});
+      setTimeout(() => { if (id === flightId) setBusy(false); }, 5500);              // safety: never stay "busy"
+    } catch (err) { console.warn('3D start at my location:', err); if (id === flightId) { setBusy(false); msg(''); } }
+  }
   const brgLL = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[0] - a[0]) * r) * Math.cos(b[1] * r),
     x = Math.cos(a[1] * r) * Math.sin(b[1] * r) - Math.sin(a[1] * r) * Math.cos(b[1] * r) * Math.cos((b[0] - a[0]) * r); return Math.atan2(y, x) / r; };   // [lng, lat]
-  function navCamera(nav) {
-    if (!map.hasLayer(sat)) {                       // satellite photo with the 3D buildings: easiest to find the way
-      [street, topo, cyclosm].forEach(l => { if (map.hasLayer(l)) map.removeLayer(l); });
-      map.addLayer(sat); map.fire('baselayerchange', {layer: sat});
-    }
-    const me = [window.myLocation[1], window.myLocation[0]];
-    const along = d => { let s = 0; for (let i = 1; i < nav.length; i++) { s += map.distance([nav[i - 1][1], nav[i - 1][0]], [nav[i][1], nav[i][0]]); if (s >= d) return nav[i]; } return nav[nav.length - 1]; };
-    let look = along(300), mid = along(90);
-    // by train the line starts at the station, not here: then look from here toward the start of that line
-    if (map.distance([me[1], me[0]], [nav[0][1], nav[0][0]]) > 400) { look = nav[0]; mid = me; }
-    m3.flyTo({center: mid, bearing: brgLL(me, look), pitch: 68, zoom: 16.8, duration: 2200, essential: true,
-      padding: {top: 40, bottom: 40 + sheetOffset(), left: panelOffset(), right: 0}});
+  // CHANGED: waits for the style, ignores bad points (NaN / nested arrays), and looks from above the roofs
+  async function navCamera(nav) {
+    const id = ++flightId; setBusy(true);
+    try {
+      if (!map.hasLayer(sat)) {                       // satellite photo with the 3D buildings: easiest to find the way
+        [street, topo, cyclosm].forEach(l => { if (map.hasLayer(l)) map.removeLayer(l); });
+        map.addLayer(sat); map.fire('baselayerchange', {layer: sat});
+      }
+      nav = (nav || []).filter(p => Array.isArray(p) && okNum(p[0]) && okNum(p[1]));
+      if (nav.length < 2 || !okLoc(window.myLocation)) { setBusy(false); return; }
+      const me = [window.myLocation[1], window.myLocation[0]];
+      await sleepUntil(() => !on || (m3 && m3.isStyleLoaded()), 6000);
+      if (id !== flightId || !on || !m3) return;
+      const along = d => { let s = 0; for (let i = 1; i < nav.length; i++) { s += map.distance([nav[i - 1][1], nav[i - 1][0]], [nav[i][1], nav[i][0]]); if (s >= d) return nav[i]; } return nav[nav.length - 1]; };
+      let look = along(300), mid = along(90);
+      // by train the line starts at the station, not here: then look from here toward the start of that line
+      if (map.distance([me[1], me[0]], [nav[0][1], nav[0][0]]) > 400) { look = nav[0]; mid = me; }
+      let brg = brgLL(me, look); if (!okNum(brg)) brg = m3.getBearing();
+      const cam = {center: mid, bearing: brg, pitch: 50, zoom: 16.2};
+      m3.once('moveend', () => { if (id === flightId) setBusy(false); });
+      try { m3.flyTo({...cam, duration: 2200, essential: true, padding: {top: 40, bottom: 40 + sheetOffset(), left: panelOffset(), right: 0}}); }
+      catch (err) { console.warn('3D directions camera:', err); m3.jumpTo(cam); setBusy(false); }
+      setTimeout(() => { if (id === flightId) setBusy(false); }, 4000);
+    } catch (err) { console.warn('3D directions:', err); setBusy(false); }
   }
   const _startNav3 = startNav;
   startNav = function (r) { if (on) navCam = true; return _startNav3.apply(this, arguments); };
@@ -2853,11 +2922,13 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
       {type: 'Feature', properties: {centre: 1}, geometry: {type: 'Point', coordinates: ll2(DATA.center)}}]));
     // directions to the route start (purple line from the 2D map)
     const navLines = navLayer.getLayers().filter(l => l instanceof L.Polyline && !(l instanceof L.CircleMarker));
-    const nav = navLines.length ? navLines[navLines.length - 1].getLatLngs().map(p => [p.lng, p.lat]) : null;
-    m3.getSource('nav').setData(fc(nav ? [{type: 'Feature', properties: {}, geometry: {type: 'LineString', coordinates: nav}}] : []));
+    // CHANGED: getLatLngs() can be nested (several parts) or hold bad points: flatten it and keep only real numbers (NaN made the camera/source throw)
+    const flat = a => Array.isArray(a) ? a.reduce((o, x) => o.concat(Array.isArray(x) ? flat(x) : [x]), []) : [a];
+    const nav = navLines.length ? flat(navLines[navLines.length - 1].getLatLngs()).filter(p => p && okNum(p.lng) && okNum(p.lat)).map(p => [p.lng, p.lat]) : null;
+    m3.getSource('nav').setData(fc(nav && nav.length > 1 ? [{type: 'Feature', properties: {}, geometry: {type: 'LineString', coordinates: nav}}] : []));
     if (navCam && nav && nav.length > 1 && window.myLocation) { navCam = false; navCamera(nav); }
     syncLayers();
-    if (fly && sel) {
+    if (fly && sel && !camBusy) {
       // stand at the route start and look along the way: the camera turns in the riding direction,
       // tilts down and shows the first kilometre of the route ahead, so the path is easy to follow
       const pts = sel.snap || sel.coords, start = pts[0];
@@ -2902,7 +2973,7 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
     if (!locMarker) { const el = document.createElement('div'); el.className = 'm3-me'; el.title = 'You are here';
       locMarker = new maplibregl.Marker({element: el}).setLngLat(ll2(ll)).addTo(m3); }
     else locMarker.setLngLat(ll2(ll));
-    if (locFly && on) { locFly = false; m3.flyTo({center: ll2(ll), zoom: Math.max(m3.getZoom(), 14), pitch: 60, duration: 1600}); }
+    if (locFly && on) { locFly = false; if (!camBusy) m3.flyTo({center: ll2(ll), zoom: Math.max(m3.getZoom(), 14), pitch: 60, duration: 1600}); }
   }
   document.addEventListener('mylocation', syncLoc);
   document.addEventListener('click', e => { if (e.target.closest && e.target.closest('.locate-btn')) { if (on && !locOn()) locFly = true; setTimeout(syncLoc, 0); } }, true);
@@ -2958,7 +3029,9 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
     let gl;
     try { gl = await loadLib(); } catch (e) { msg('The 3D map needs internet. Check your connection and try again.'); return; }
     if (!on) return;
-    const c = map.getCenter();
+    const g0 = okLoc(window.myLocation) ? window.myLocation : okLoc(window.myLastLocation) ? window.myLastLocation : null;
+    const c = g0 ? {lat: g0[0], lng: g0[1]} : map.getCenter();      // CHANGED: start at my position, not at the old map centre
+    setBusy(true);                                                    // the start flight owns the camera until it ends
     if (!m3) {
       const sources = {
         dem: {type: 'raster-dem', tiles: [DEM], tileSize: 256, maxzoom: 15, encoding: 'terrarium'},
@@ -3002,7 +3075,7 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
         ]}
       });
       requestAnimationFrame(() => m3.resize()); addEventListener('resize', () => on && m3.resize());
-      m3.on('load', () => { m3.resize(); m3.setTerrain({source: 'dem', exaggeration: 1.4}); msg(''); refresh(true); syncLoc(); if (liveData) live3d(liveData.pts, liveData.follow); pulse3d(); });
+      m3.on('load', () => { m3.resize(); m3.setTerrain({source: 'dem', exaggeration: 1.4}); if (!camBusy) msg(''); refresh(true); syncLoc(); if (liveData) live3d(liveData.pts, liveData.follow); pulse3d(); });
       // the same animations as in 2D: the heat map fades slowly (60 % – 100 %), the bike icons grow a little and glow red
       const still = matchMedia('(prefers-reduced-motion: reduce)');
       let lastPulse = 0;
@@ -3034,10 +3107,12 @@ window.PHONE_PREVIEW = /[?&]phone=1\b/.test(location.search);
       m3.getCanvas().addEventListener('mouseleave', bikeEnd);
       m3.on('movestart', e => { if (e && e.originalEvent && bikeMk) bikeEnd(); });
     } else {
-      m3.resize(); m3.jumpTo({center: [c.lng, c.lat], zoom: Math.max(1, map.getZoom() - 1)}); refresh(true); syncLoc(); msg('');
+      m3.resize(); refresh(false); syncLoc();
     }
+    liveStart();       // ADDED: every time 3D is opened the camera starts at my live location
   }
   function close3d() {
+    stopFlight();      // ADDED: stop a running flight cleanly
     on = false; box.hidden = true; document.body.classList.remove('is-3d'); msg(''); bikeEnd();
     document.dispatchEvent(new Event('m3rotate'));
     if (btn3d) { btn3d.textContent = '3D'; btn3d.title = '3D map'; btn3d.setAttribute('aria-label', '3D map'); }
@@ -3740,7 +3815,7 @@ function downloadGpx(name, pts) {
     // in 3D the map turns with the phone, like a navigation app
     if (document.body.classList.contains('is-3d') && m3) {
       const b = m3.getBearing(), d = ((PH.heading - b + 540) % 360) - 180;
-      if (Math.abs(d) > 1) m3.setBearing(PH.heading);
+      if (Math.abs(d) > 1 && !window._camBusy3d) m3.setBearing(PH.heading);
     }
     document.body.classList.add('has-heading');
     update();
@@ -4053,6 +4128,7 @@ body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
     start();
   }
   function close() {
+    camId++; try { viewer && viewer.camera.cancelFlight(); } catch (e) {}      // ADDED: stop a running flight
     on = false; box.hidden = true; document.body.classList.remove('is-p3d');
     box.querySelectorAll('.p3d-card').forEach(c => c.remove());
     if (btn) { btn.innerHTML = 'Photo<br>3D'; btn.title = 'Photo 3D (Google 3D tiles)'; }
@@ -4083,7 +4159,7 @@ body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
       }, C.ScreenSpaceEventType.LEFT_CLICK);
       document.addEventListener('mylocation', () => on && drawMe());
     }
-    msg(''); draw(); camRoute(true);
+    msg(''); draw(); camStartMe();      // CHANGED: Photo 3D also starts at my live location
   }
 
   // ---- drawing ----
@@ -4106,34 +4182,85 @@ body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
         disableDepthTestDistance: Number.POSITIVE_INFINITY}, description: r.name})));
     drawNav(); drawMe();
   }
+  // ADDED: safe numbers, ground height from the 3D tiles (with cache) and a lift so line and dot are above the buildings
+  const okNum = v => typeof v === 'number' && Number.isFinite(v);
+  const okLoc = p => Array.isArray(p) && okNum(p[0]) && okNum(p[1]) && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180;
+  const LIFT_ME = 12;                      // live dot: metres above the tile surface (roofs included)
+  async function heights(pts) {            // pts = [[lat, lng], ...] -> heights or null (not ready / not supported)
+    try {
+      if (!viewer || !viewer.scene.sampleHeightSupported) return null;
+      const r = await viewer.scene.sampleHeightMostDetailed(pts.map(p => C.Cartographic.fromDegrees(p[1], p[0])));
+      return r.map(c => c && okNum(c.height) ? c.height : null);
+    } catch (e) { return null; }
+  }
+  const dash = () => new C.PolylineDashMaterialProperty({color: C.Color.fromCssColorString('#7b3fe4'), dashLength: 18});
+  let navSeq = 0;
   function drawNav() {
     if (!viewer) return;
     if (ents.nav) { viewer.entities.remove(ents.nav); ents.nav = null; }
+    const seq = ++navSeq;
     const navLines = navLayer.getLayers().filter(l => l instanceof L.Polyline && !(l instanceof L.CircleMarker));
     if (!navLines.length) return;
-    const ll = navLines[navLines.length - 1].getLatLngs().map(p => [p.lat, p.lng]);
+    const flat = a => Array.isArray(a) ? a.reduce((o, x) => o.concat(Array.isArray(x) ? flat(x) : [x]), []) : [a];
+    const ll = flat(navLines[navLines.length - 1].getLatLngs()).filter(p => p && okNum(p.lat) && okNum(p.lng)).map(p => [p.lat, p.lng]);
+    if (ll.length < 2) return;
     ents.nav = viewer.entities.add({polyline: {positions: C.Cartesian3.fromDegreesArray(deg(ll)), width: 6, clampToGround: true,
-      classificationType: C.ClassificationType.CESIUM_3D_TILE, material: new C.PolylineDashMaterialProperty({color: C.Color.fromCssColorString('#7b3fe4'), dashLength: 18})}});
+      classificationType: C.ClassificationType.CESIUM_3D_TILE, material: dash()}});
     return ll;
   }
-  function drawMe() {
+  let meSeq = 0, meH = null;
+  async function drawMe() {
     if (!viewer) return;
+    const seq = ++meSeq, m = window.myLocation;
+    if (!okLoc(m)) { if (ents.me) { viewer.entities.remove(ents.me); ents.me = null; } return; }
+    // ground height only re-read when I moved more than ~15 m (saves work while riding)
+    if (!meH || Math.abs(meH.lat - m[0]) > 0.00014 || Math.abs(meH.lng - m[1]) > 0.0002) {
+      const h = await heights([m]); if (seq !== meSeq || !viewer) return;
+      meH = {lat: m[0], lng: m[1], h: h && h[0] != null ? h[0] : null};
+    }
     if (ents.me) { viewer.entities.remove(ents.me); ents.me = null; }
-    const m = window.myLocation; if (!m) return;
-    ents.me = viewer.entities.add({position: C.Cartesian3.fromDegrees(m[1], m[0]), point: {pixelSize: 16, color: C.Color.fromCssColorString('#1a73e8'),
-      outlineColor: C.Color.WHITE, outlineWidth: 3, heightReference: C.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY}});
+    const known = meH.h != null;
+    ents.me = viewer.entities.add({position: C.Cartesian3.fromDegrees(m[1], m[0], known ? meH.h + LIFT_ME : 0), point: {pixelSize: 16, color: C.Color.fromCssColorString('#1a73e8'),
+      outlineColor: C.Color.WHITE, outlineWidth: 3, heightReference: known ? C.HeightReference.NONE : C.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY}});
   }
 
   // ---- camera: stand behind a point and look in a direction ----
   const brg = (a, b) => { const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r),
     x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r); return Math.atan2(y, x); };
   const along = (pts, d) => { let s = 0; for (let i = 1; i < pts.length; i++) { s += map.distance(pts[i - 1].slice(0, 2), pts[i].slice(0, 2)); if (s >= d) return pts[i]; } return pts[pts.length - 1]; };
-  async function look(at, toward, range) {
-    if (!viewer) return;
+  async function look(at, toward, range, opt) {
+    opt = opt || {};
+    if (!viewer || !okLoc(at) || !okLoc(toward)) return;
     let hgt = 450;   // ground height in metres, read from the 3D tiles when possible
-    try { const c = await viewer.scene.sampleHeightMostDetailed([C.Cartographic.fromDegrees(at[1], at[0])]); if (c[0] && isFinite(c[0].height)) hgt = c[0].height; } catch (e) {}
-    viewer.camera.flyToBoundingSphere(new C.BoundingSphere(C.Cartesian3.fromDegrees(at[1], at[0], hgt), 1),
-      {offset: new C.HeadingPitchRange(brg(at, toward), C.Math.toRadians(-28), range), duration: 2.2});
+    const h = await heights([at]); if (h && h[0] != null) hgt = h[0];
+    if (!viewer || !on) return;
+    const o = {offset: new C.HeadingPitchRange(brg(at, toward), C.Math.toRadians(opt.pitch == null ? -28 : opt.pitch), range), duration: opt.duration || 2.2};
+    if (opt.easing) o.easingFunction = opt.easing;
+    viewer.camera.flyToBoundingSphere(new C.BoundingSphere(C.Cartesian3.fromDegrees(at[1], at[0], hgt), 1), o);
+  }
+  // ADDED: Photo 3D always begins at my live location: slow flight (3.5 s), tilted, heading = direction of travel (north if unknown)
+  let camId = 0;
+  async function camStartMe() {
+    const id = ++camId, alive = () => id === camId && on && viewer;
+    let me = okLoc(window.myLocation) ? window.myLocation : null;
+    if (!me) {
+      msg('Finding your location…');
+      const lb = document.querySelector('.locate-btn'), t0 = Date.now();
+      if (lb && lb.getAttribute('aria-pressed') !== 'true') lb.click();
+      await new Promise(res => (function tick() { if (id !== camId || okLoc(window.myLocation) || Date.now() - t0 > 9000
+        || (Date.now() - t0 > 900 && lb && lb.getAttribute('aria-pressed') === 'false')) return res(); setTimeout(tick, 150); })());
+      if (!alive()) return;
+      me = okLoc(window.myLocation) ? window.myLocation : okLoc(window.myLastLocation) ? window.myLastLocation : null;
+      if (!me) { const c = map.getCenter(); me = [c.lat, c.lng]; msg('Live location not available – starting at the map centre'); setTimeout(() => { if (id === camId) msg(''); }, 3500); }
+    }
+    // wait until the first 3D tiles are there, so the camera does not land at the wrong height
+    msg('Loading 3D tiles…');
+    await new Promise(res => { const t0 = Date.now(); (function tick() { if (id !== camId || !tiles || tiles.tilesLoaded || Date.now() - t0 > 7000) return res(); setTimeout(tick, 150); })(); });
+    if (!alive()) return;
+    msg('');
+    const hd = okNum(window.myHeading) ? window.myHeading : 0, r = hd * Math.PI / 180;     // heading in degrees, 0 = north
+    const ahead = [me[0] + 0.003 * Math.cos(r), me[1] + 0.003 * Math.sin(r) / Math.max(0.2, Math.cos(me[0] * Math.PI / 180))];
+    look(me, ahead, 450, {duration: 3.5, pitch: -32, easing: C.EasingFunction.QUADRATIC_IN_OUT});
   }
   function camRoute(fallback) {
     const r = DATA.routes.find(x => x.id === state.selected);
@@ -4174,7 +4301,7 @@ body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
   map.eachLayer(l => { if (l instanceof L.TileLayer) tiles.push(l); });
   function setLite(on) {
     document.body.classList.toggle('lite', on);
-    try { localStorage.setItem(KEY, on ? '1' : '0'); } catch (e) {}
+    // CHANGED: the mode is no longer saved – every page load / refresh starts in Full mode
     const mb = window._liteMapBtn;
     if (mb) { mb.innerHTML = on ? '⚡<span>Lite</span>' : '⚡<span>Full</span>'; mb.setAttribute('aria-pressed', String(on));
       mb.setAttribute('aria-label', on ? 'Lite mode on – tap for full mode' : 'Full mode – tap for Lite mode'); }
@@ -4211,10 +4338,11 @@ body.is-p3d .btnp3d { background: #1a73e8; color: #fff; }
   };
   mctl.addTo(map);
   window._liteMapBtn.innerHTML = '⚡<span>Full</span>'; window._liteMapBtn.setAttribute('aria-pressed', 'false'); window._liteMapBtn.setAttribute('aria-label', 'Full mode – tap for Lite mode');
-  let start = false; try { start = localStorage.getItem(KEY) === '1'; } catch (e) {}
-  // smartphone: always starts in Lite mode (it can still be switched off in Settings for this visit)
-  const phone = window.innerWidth <= 820 || matchMedia('(pointer: coarse)').matches || window.PHONE_PREVIEW;
-  if (start || phone) setLite(true); else btn.title = 'Lite mode: faster, less data';
+  // CHANGED: always start in Full mode. Any mode saved by an older version (localStorage / sessionStorage) is deleted and ignored;
+  // there is no URL parameter for the mode. Lite can still be switched on later, but only for the current visit.
+  try { localStorage.removeItem(KEY); sessionStorage.removeItem(KEY); } catch (e) {}
+  document.body.classList.remove('lite');
+  setLite(false); btn.title = 'Lite mode: faster, less data';
 })();
 </script>
 </body>
